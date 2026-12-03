@@ -1,9 +1,9 @@
 package bank.exception;
 
-/** Thrown when an amount is zero or negative. */
+/** Thrown when an amount is zero, negative or too large. */
 public class InvalidAmountException extends BankException {
 
-    public InvalidAmountException() {
-        super("Amount must be greater than zero");
+    public InvalidAmountException(String message) {
+        super(message);
     }
 }

@@ -1,98 +1,63 @@
 package bank.model;
 
 import bank.exception.InsufficientFundsException;
-import bank.exception.InvalidAmountException;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Base class for every bank account (ABSTRACTION).
+ * A bank account: id, owner name and balance (the "accounts" table).
  * The balance is private and can only change through deposit() and
  * withdraw() (ENCAPSULATION). Each account has its own lock, so many
- * threads can use the same account safely.
+ * client threads can use the same account safely.
  */
-public abstract class Account implements Identifiable {
+public class Account implements Identifiable {
 
-    // static: shared by all accounts, used to create account numbers
-    private static int nextNumber = 1001;
-
-    private final String accountNumber;
-    private final String ownerName;
-    private final String pin;
+    private final int id;
+    private final String name;
     private double balance;
 
     private final ReentrantLock lock = new ReentrantLock();
 
-    protected Account(String ownerName, String pin, double openingBalance) {
-        this.accountNumber = generateAccountNumber();
-        this.ownerName = ownerName;
-        this.pin = pin;
-        this.balance = openingBalance;
-    }
-
-    /** Second constructor (OVERLOADING): for an account loaded from the database. */
-    protected Account(String accountNumber, String ownerName, String pin, double balance) {
-        this.accountNumber = accountNumber;
-        this.ownerName = ownerName;
-        this.pin = pin;
+    public Account(int id, String name, double balance) {
+        this.id = id;
+        this.name = name;
         this.balance = balance;
-        skipUsedNumber(accountNumber);
     }
 
-    private static synchronized String generateAccountNumber() {
-        return "ACC" + nextNumber++;
-    }
-
-    /** Makes sure new accounts never reuse a number that already exists. */
-    private static synchronized void skipUsedNumber(String accountNumber) {
-        int number = Integer.parseInt(accountNumber.substring(3)); // "ACC1005" -> 1005
-        if (number >= nextNumber) {
-            nextNumber = number + 1;
-        }
-    }
-
-    // ---- Each account type must answer these (POLYMORPHISM) ----
-
-    public abstract AccountType getType();
-
-    /** Is this account allowed to take out this amount? */
-    protected abstract boolean canWithdraw(double amount);
-
-    /** Money added (+) or removed (-) at the end of each month. */
-    public abstract double monthlyChange();
-
-    // ---- Operations ----
-
-    public void deposit(double amount) throws InvalidAmountException {
-        checkAmount(amount);
+    /** The caller has already checked that the amount is valid (see Bank). */
+    public void deposit(double amount) {
         lock.lock();
         try {
-            balance += amount;
+            balance = roundToCents(balance + amount);
         } finally {
             lock.unlock();
         }
     }
 
-    public void withdraw(double amount) throws InvalidAmountException, InsufficientFundsException {
-        checkAmount(amount);
+    public void withdraw(double amount) throws InsufficientFundsException {
         lock.lock();
         try {
-            if (!canWithdraw(amount)) {
-                throw new InsufficientFundsException(accountNumber);
+            if (amount > balance) {
+                throw new InsufficientFundsException(id);
             }
-            balance -= amount;
+            balance = roundToCents(balance - amount);
         } finally {
             lock.unlock();
         }
     }
 
-    private void checkAmount(double amount) throws InvalidAmountException {
-        if (amount <= 0) {
-            throw new InvalidAmountException();
+    /** Used only to undo a change when saving it in the database failed. */
+    public void restoreBalance(double oldBalance) {
+        lock.lock();
+        try {
+            balance = oldBalance;
+        } finally {
+            lock.unlock();
         }
     }
 
-    public boolean checkPin(String enteredPin) {
-        return pin.equals(enteredPin);
+    /** Keeps the balance at 2 decimals so tiny floating-point errors do not add up. */
+    private static double roundToCents(double value) {
+        return Math.round(value * 100) / 100.0;
     }
 
     // The bank uses these to hold two accounts at once during a transfer.
@@ -104,24 +69,13 @@ public abstract class Account implements Identifiable {
         lock.unlock();
     }
 
-    // ---- Getters ----
-
     @Override
-    public String getId() {
-        return accountNumber;
+    public int getId() {
+        return id;
     }
 
-    public String getAccountNumber() {
-        return accountNumber;
-    }
-
-    public String getOwnerName() {
-        return ownerName;
-    }
-
-    /** Needed only to save the account in the database. */
-    public String getPin() {
-        return pin;
+    public String getName() {
+        return name;
     }
 
     public double getBalance() {
@@ -131,11 +85,5 @@ public abstract class Account implements Identifiable {
         } finally {
             lock.unlock();
         }
-    }
-
-    @Override
-    public String toString() {
-        return String.format("%-8s %-9s %-15s %12s",
-                accountNumber, getType(), ownerName, Money.format(getBalance()));
     }
 }

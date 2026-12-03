@@ -12,14 +12,14 @@ import java.util.Map;
  */
 public class Repository<T extends Identifiable> {
 
-    private final Map<String, T> items = new LinkedHashMap<>();
+    private final Map<Integer, T> items = new LinkedHashMap<>();
 
     public synchronized void add(T item) {
         items.put(item.getId(), item);
     }
 
     /** Returns the item, or null if the id is unknown. */
-    public synchronized T findById(String id) {
+    public synchronized T findById(int id) {
         return items.get(id);
     }
 

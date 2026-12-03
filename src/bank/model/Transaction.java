@@ -1,104 +1,47 @@
 package bank.model;
 
-import java.time.LocalDateTime;
+import java.time.Instant;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.Locale;
 
-/** One record in the bank's history. It never changes after it is created. */
+/**
+ * One row of the "transactions" table. It never changes after it is created.
+ * src or dest is null when there is no account on that side:
+ * a DEPOSIT has no source, a WITHDRAW has no destination.
+ */
 public class Transaction {
 
-    // AtomicInteger gives every transaction a unique id, even with many threads
-    private static final AtomicInteger nextId = new AtomicInteger(1);
-    private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss");
+    private static final DateTimeFormatter TIME_FORMAT =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault());
 
     private final int id;
-    private final TransactionType type;
-    private final String fromAccount; // null for deposits
-    private final String toAccount;   // null for withdrawals
+    private final Integer src;       // null for deposits
+    private final Integer dest;      // null for withdrawals
     private final double amount;
-    private final TransactionStatus status;
-    private final String note;
-    private final LocalDateTime time;
+    private final TransactionType type;
+    private final long timestamp;    // seconds since 1970
 
-    public Transaction(TransactionType type, String fromAccount, String toAccount,
-                       double amount, TransactionStatus status, String note) {
-        this.id = nextId.getAndIncrement();
-        this.type = type;
-        this.fromAccount = fromAccount;
-        this.toAccount = toAccount;
-        this.amount = amount;
-        this.status = status;
-        this.note = note;
-        this.time = LocalDateTime.now();
-    }
-
-    /** Second constructor (OVERLOADING): for a transaction loaded from the database. */
-    public Transaction(int id, TransactionType type, String fromAccount, String toAccount,
-                       double amount, TransactionStatus status, String note, LocalDateTime time) {
+    public Transaction(int id, Integer src, Integer dest, double amount, TransactionType type, long timestamp) {
         this.id = id;
-        this.type = type;
-        this.fromAccount = fromAccount;
-        this.toAccount = toAccount;
+        this.src = src;
+        this.dest = dest;
         this.amount = amount;
-        this.status = status;
-        this.note = (note == null) ? "" : note;
-        this.time = time;
-
-        // new transactions must continue after the biggest saved id
-        if (id >= nextId.get()) {
-            nextId.set(id + 1);
-        }
-    }
-
-    public int getId() {
-        return id;
-    }
-
-    public String getFromAccount() {
-        return fromAccount;
-    }
-
-    public String getToAccount() {
-        return toAccount;
-    }
-
-    public String getNote() {
-        return note;
-    }
-
-    public LocalDateTime getTime() {
-        return time;
-    }
-
-    /** Does this transaction touch the given account? */
-    public boolean involves(String accountNumber) {
-        return accountNumber.equals(fromAccount) || accountNumber.equals(toAccount);
-    }
-
-    public TransactionType getType() {
-        return type;
-    }
-
-    public double getAmount() {
-        return amount;
-    }
-
-    public TransactionStatus getStatus() {
-        return status;
+        this.type = type;
+        this.timestamp = timestamp;
     }
 
     @Override
     public String toString() {
         String accounts;
-        if (fromAccount != null && toAccount != null) {
-            accounts = fromAccount + " -> " + toAccount;
-        } else if (fromAccount != null) {
-            accounts = fromAccount;
+        if (type == TransactionType.DEPOSIT) {
+            accounts = "to " + dest;
+        } else if (type == TransactionType.WITHDRAW) {
+            accounts = "from " + src;
         } else {
-            accounts = toAccount;
+            accounts = src + " -> " + dest;
         }
-        String text = String.format("#%-4d %s  %-8s %-19s %12s  %s",
-                id, time.format(TIME_FORMAT), type, accounts, Money.format(amount), status);
-        return note.isEmpty() ? text : text + "  (" + note + ")";
+        return String.format(Locale.US, "#%d %s %s %s %.2f",
+                id, TIME_FORMAT.format(Instant.ofEpochSecond(timestamp)), type, accounts, amount);
     }
 }

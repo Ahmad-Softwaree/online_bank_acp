@@ -5,211 +5,165 @@ import bank.exception.AccountNotFoundException;
 import bank.exception.BankException;
 import bank.exception.InvalidAmountException;
 import bank.model.Account;
-import bank.model.AccountType;
-import bank.model.CheckingAccount;
-import bank.model.SavingsAccount;
 import bank.model.Transaction;
-import bank.model.TransactionStatus;
 import bank.model.TransactionType;
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 
 /**
- * The bank: keeps all accounts and performs every transaction.
- * All methods are safe to call from many threads at the same time.
- * If a database is given, every change is also saved in MySQL.
+ * The bank: keeps all accounts and performs every operation.
+ * All methods are safe to call from many client threads at the same time,
+ * and every change is saved in the database.
  */
 public class Bank {
 
-    private final String name;
-    private final Database database; // null = no database, memory only
-    private final Repository<Account> accounts = new Repository<>();
-    private final List<Transaction> transactions = Collections.synchronizedList(new ArrayList<>());
+    private static final double MAX_AMOUNT = 1_000_000_000;
+    private static final int MAX_NAME_LENGTH = 50;
 
-    public Bank(String name, Database database) {
-        this.name = name;
+    private final Database database;
+    private final Repository<Account> accounts = new Repository<>();
+
+    public Bank(Database database) throws BankException {
         this.database = database;
 
-        // Bring back everything that was saved the last time the program ran
-        if (database != null) {
-            for (Account account : database.loadAccounts()) {
-                accounts.add(account);
-            }
-            transactions.addAll(database.loadTransactions());
+        // Bring back the accounts that were saved the last time the server ran
+        for (Account account : database.loadAccounts()) {
+            accounts.add(account);
         }
-    }
-
-    public String getName() {
-        return name;
     }
 
     // ---------------- Accounts ----------------
 
-    public Account openAccount(AccountType type, String ownerName, String pin, double openingBalance)
-            throws InvalidAmountException {
-        if (openingBalance < 0) {
-            throw new InvalidAmountException();
+    public Account createAccount(String name, double openingBalance) throws BankException {
+        if (name == null || name.isBlank()) {
+            throw new BankException("Name cannot be empty");
         }
-        Account account;
-        if (type == AccountType.SAVINGS) {
-            account = new SavingsAccount(ownerName, pin, openingBalance);
-        } else {
-            account = new CheckingAccount(ownerName, pin, openingBalance);
+        if (name.length() > MAX_NAME_LENGTH) {
+            throw new BankException("Name is too long (maximum " + MAX_NAME_LENGTH + " characters)");
         }
+        if (Double.isNaN(openingBalance) || openingBalance < 0) {
+            throw new InvalidAmountException("Opening balance cannot be negative");
+        }
+        checkMaximum(openingBalance);
+
+        int id = database.insertAccount(name, openingBalance); // MySQL chooses the id
+        Account account = new Account(id, name, openingBalance);
         accounts.add(account);
-        if (database != null) {
-            database.saveAccount(account);
-        }
         return account;
     }
 
-    public Account findAccount(String accountNumber) throws AccountNotFoundException {
-        Account account = accounts.findById(accountNumber);
+    public Account findAccount(int id) throws AccountNotFoundException {
+        Account account = accounts.findById(id);
         if (account == null) {
-            throw new AccountNotFoundException(accountNumber);
+            throw new AccountNotFoundException(id);
         }
         return account;
     }
 
-    public Account login(String accountNumber, String pin) throws BankException {
-        Account account = findAccount(accountNumber);
-        if (!account.checkPin(pin)) {
-            throw new BankException("Wrong PIN");
-        }
-        return account;
+    public double getBalance(int id) throws BankException {
+        return findAccount(id).getBalance();
     }
 
-    public List<Account> getAllAccounts() {
-        return accounts.findAll();
-    }
+    // ---------------- Money operations ----------------
+    // Each operation holds the account lock(s) from the check until the
+    // database write is finished, so two clients can never see or save
+    // a half-finished balance.
 
-    public double getTotalBalance() {
-        double total = 0;
-        for (Account account : accounts.findAll()) {
-            total += account.getBalance();
-        }
-        return total;
-    }
+    /** Returns the new balance. */
+    public double deposit(int id, double amount) throws BankException {
+        checkAmount(amount);
+        Account account = findAccount(id);
 
-    // ---------------- Transactions ----------------
-    // Each operation holds the account lock until it has also been recorded,
-    // so the balances saved in the database are always in the right order.
-
-    public void deposit(String accountNumber, double amount) throws BankException {
-        Account account = findAccount(accountNumber);
         account.lock();
         try {
+            double oldBalance = account.getBalance();
             account.deposit(amount);
-            record(TransactionType.DEPOSIT, null, accountNumber, amount, TransactionStatus.SUCCESS, "", account);
-        } catch (BankException e) {
-            record(TransactionType.DEPOSIT, null, accountNumber, amount, TransactionStatus.FAILED, e.getMessage());
-            throw e;
+            try {
+                database.record(TransactionType.DEPOSIT, null, id, amount, account);
+            } catch (BankException e) {
+                account.restoreBalance(oldBalance); // keep memory equal to the database
+                throw e;
+            }
+            return account.getBalance();
         } finally {
             account.unlock();
         }
     }
 
-    public void withdraw(String accountNumber, double amount) throws BankException {
-        Account account = findAccount(accountNumber);
+    /** Returns the new balance. */
+    public double withdraw(int id, double amount) throws BankException {
+        checkAmount(amount);
+        Account account = findAccount(id);
+
         account.lock();
         try {
-            account.withdraw(amount);
-            record(TransactionType.WITHDRAW, accountNumber, null, amount, TransactionStatus.SUCCESS, "", account);
-        } catch (BankException e) {
-            record(TransactionType.WITHDRAW, accountNumber, null, amount, TransactionStatus.FAILED, e.getMessage());
-            throw e;
+            double oldBalance = account.getBalance();
+            account.withdraw(amount); // throws InsufficientFundsException if there is not enough money
+            try {
+                database.record(TransactionType.WITHDRAW, id, null, amount, account);
+            } catch (BankException e) {
+                account.restoreBalance(oldBalance);
+                throw e;
+            }
+            return account.getBalance();
         } finally {
             account.unlock();
         }
     }
 
-    public void transfer(String fromNumber, String toNumber, double amount) throws BankException {
-        Account from = findAccount(fromNumber);
-        Account to = findAccount(toNumber);
+    public void transfer(int srcId, int destId, double amount) throws BankException {
+        checkAmount(amount);
+        Account from = findAccount(srcId);
+        Account to = findAccount(destId);
         if (from == to) {
             throw new BankException("Cannot transfer to the same account");
         }
 
-        // DEADLOCK PREVENTION: always lock the smaller account number first.
-        // Without this, A->B and B->A at the same time could wait on each other forever.
-        Account first = fromNumber.compareTo(toNumber) < 0 ? from : to;
+        // DEADLOCK PREVENTION: always lock the account with the smaller id first.
+        // Without this, TRANSFER 1 2 and TRANSFER 2 1 at the same moment
+        // could each hold one lock and wait for the other forever.
+        Account first = (srcId < destId) ? from : to;
         Account second = (first == from) ? to : from;
 
         first.lock();
         second.lock();
         try {
+            double oldFrom = from.getBalance();
+            double oldTo = to.getBalance();
             from.withdraw(amount);
             to.deposit(amount);
-            record(TransactionType.TRANSFER, fromNumber, toNumber, amount, TransactionStatus.SUCCESS, "", from, to);
-        } catch (BankException e) {
-            record(TransactionType.TRANSFER, fromNumber, toNumber, amount, TransactionStatus.FAILED, e.getMessage());
-            throw e;
+            try {
+                database.record(TransactionType.TRANSFER, srcId, destId, amount, from, to);
+            } catch (BankException e) {
+                from.restoreBalance(oldFrom);
+                to.restoreBalance(oldTo);
+                throw e;
+            }
         } finally {
             second.unlock();
             first.unlock();
         }
     }
 
-    /**
-     * End of month: every account applies its own rule (POLYMORPHISM).
-     * Savings accounts receive interest, checking accounts pay a fee.
-     */
-    public void runMonthEnd() {
-        for (Account account : accounts.findAll()) {
-            String number = account.getAccountNumber();
-            account.lock();
-            try {
-                double change = account.monthlyChange();
-                try {
-                    if (change > 0) {
-                        account.deposit(change);
-                        record(TransactionType.INTEREST, null, number, change, TransactionStatus.SUCCESS, "", account);
-                    } else if (change < 0) {
-                        account.withdraw(-change);
-                        record(TransactionType.FEE, number, null, -change, TransactionStatus.SUCCESS, "", account);
-                    }
-                } catch (BankException e) {
-                    record(TransactionType.FEE, number, null, Math.abs(change), TransactionStatus.FAILED, e.getMessage());
-                }
-            } finally {
-                account.unlock();
-            }
-        }
-    }
-
-    /**
-     * Adds a transaction to the history and saves it in the database,
-     * together with the new balance of every account that changed (VARARGS).
-     */
-    private void record(TransactionType type, String from, String to, double amount,
-                        TransactionStatus status, String note, Account... changedAccounts) {
-        Transaction transaction = new Transaction(type, from, to, amount, status, note);
-        transactions.add(transaction);
-
-        if (database != null) {
-            for (Account account : changedAccounts) {
-                database.saveBalance(account.getAccountNumber(), account.getBalance());
-            }
-            database.saveTransaction(transaction);
-        }
-    }
-
     // ---------------- History ----------------
 
-    public List<Transaction> getAllTransactions() {
-        synchronized (transactions) {
-            return new ArrayList<>(transactions);
-        }
+    /** The history is read from the database. */
+    public List<Transaction> getHistory(int id) throws BankException {
+        findAccount(id); // make sure the account exists
+        return database.loadHistory(id);
     }
 
-    public List<Transaction> getHistory(String accountNumber) {
-        List<Transaction> result = new ArrayList<>();
-        for (Transaction transaction : getAllTransactions()) {
-            if (transaction.involves(accountNumber)) {
-                result.add(transaction);
-            }
+    // ---------------- Validation ----------------
+
+    private void checkAmount(double amount) throws InvalidAmountException {
+        if (Double.isNaN(amount) || amount <= 0) {
+            throw new InvalidAmountException("Amount must be greater than zero");
         }
-        return result;
+        checkMaximum(amount);
+    }
+
+    private void checkMaximum(double amount) throws InvalidAmountException {
+        if (amount > MAX_AMOUNT) {
+            throw new InvalidAmountException("Amount is too large (maximum 1000000000)");
+        }
     }
 }

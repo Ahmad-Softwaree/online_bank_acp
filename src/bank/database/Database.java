@@ -1,11 +1,8 @@
 package bank.database;
 
+import bank.exception.BankException;
 import bank.model.Account;
-import bank.model.AccountType;
-import bank.model.CheckingAccount;
-import bank.model.SavingsAccount;
 import bank.model.Transaction;
-import bank.model.TransactionStatus;
 import bank.model.TransactionType;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -15,17 +12,21 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.sql.Timestamp;
+import java.sql.Types;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
 
 /**
  * All JDBC code of the project is in this one class.
- * It saves accounts and transactions in MySQL and loads them again at startup.
+ * It uses the two tables required by the assignment:
+ *
+ *   accounts(id, name, balance)
+ *   transactions(id, src, dest, amount, type, timestamp)
  *
  * Every method is synchronized because one Connection is shared by all the
- * threads of the simulation, and a Connection must be used by one thread at a time.
+ * client threads, and a Connection must be used by one thread at a time.
  */
 public class Database {
 
@@ -35,11 +36,8 @@ public class Database {
         this.connection = connection;
     }
 
-    /**
-     * Connects to MySQL using the settings in db.properties.
-     * Returns null if the connection fails, so the program can still run in memory.
-     */
-    public static Database connect() {
+    /** Connects to MySQL using the settings in db.properties and prepares the tables. */
+    public static Database connect() throws BankException {
         try {
             Properties settings = new Properties();
             try (FileInputStream file = new FileInputStream("db.properties")) {
@@ -50,23 +48,20 @@ public class Database {
             String user = settings.getProperty("db.user");
             String password = settings.getProperty("db.password");
 
-            Class.forName("com.mysql.cj.jdbc.Driver");                               // 1. load the driver
+            Class.forName("com.mysql.cj.jdbc.Driver");                                // 1. load the driver
             Connection connection = DriverManager.getConnection(url, user, password); // 2. connect
 
             Database database = new Database(connection);
             database.createTables(name);                                              // 3. prepare tables
-            System.out.println("Database connected: " + name);
             return database;
 
         } catch (IOException e) {
-            System.out.println("Database: cannot read db.properties (" + e.getMessage() + ")");
+            throw new BankException("Cannot read db.properties (" + e.getMessage() + ")");
         } catch (ClassNotFoundException e) {
-            System.out.println("Database: MySQL driver not found. Check the lib folder.");
+            throw new BankException("MySQL driver not found. Check the lib folder.");
         } catch (SQLException e) {
-            System.out.println("Database: cannot connect (" + e.getMessage() + ")");
+            throw new BankException("Cannot connect to MySQL (" + e.getMessage() + ")");
         }
-        System.out.println("Running WITHOUT a database: data will not be saved.");
-        return null;
     }
 
     private void createTables(String databaseName) throws SQLException {
@@ -77,134 +72,144 @@ public class Database {
             statement.executeUpdate("CREATE DATABASE IF NOT EXISTS " + databaseName);
             statement.execute("USE " + databaseName);
             statement.executeUpdate(
-                    "CREATE TABLE IF NOT EXISTS accounts ("
-                    + "account_number VARCHAR(10) PRIMARY KEY, "
-                    + "type VARCHAR(10) NOT NULL, "
-                    + "owner_name VARCHAR(50) NOT NULL, "
-                    + "pin VARCHAR(4) NOT NULL, "
-                    + "balance DOUBLE NOT NULL)");
+                    "CREATE TABLE IF NOT EXISTS accounts("
+                    + "id INTEGER PRIMARY KEY AUTO_INCREMENT, "
+                    + "name TEXT, "
+                    + "balance REAL)");
             statement.executeUpdate(
-                    "CREATE TABLE IF NOT EXISTS transactions ("
-                    + "id INT PRIMARY KEY, "
-                    + "type VARCHAR(10) NOT NULL, "
-                    + "from_account VARCHAR(10), "
-                    + "to_account VARCHAR(10), "
-                    + "amount DOUBLE NOT NULL, "
-                    + "status VARCHAR(10) NOT NULL, "
-                    + "note VARCHAR(100), "
-                    + "created_at DATETIME NOT NULL)");
+                    "CREATE TABLE IF NOT EXISTS transactions("
+                    + "id INTEGER PRIMARY KEY AUTO_INCREMENT, "
+                    + "src INTEGER, "
+                    + "dest INTEGER, "
+                    + "amount REAL, "
+                    + "type TEXT, "
+                    + "timestamp INTEGER)");
         }
     }
 
     // ---------------- Accounts ----------------
 
-    /** CREATE: insert a new account. */
-    public synchronized void saveAccount(Account account) {
-        String sql = "INSERT INTO accounts (account_number, type, owner_name, pin, balance) VALUES (?, ?, ?, ?, ?)";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setString(1, account.getAccountNumber());
-            ps.setString(2, account.getType().name());
-            ps.setString(3, account.getOwnerName());
-            ps.setString(4, account.getPin());
-            ps.setDouble(5, account.getBalance());
+    /** CREATE: insert a new account and return the id that MySQL gave it. */
+    public synchronized int insertAccount(String name, double balance) throws BankException {
+        String sql = "INSERT INTO accounts (name, balance) VALUES (?, ?)";
+        try (PreparedStatement ps = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+            ps.setString(1, name);
+            ps.setDouble(2, balance);
             ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                keys.next();
+                return keys.getInt(1);
+            }
         } catch (SQLException e) {
-            printError(e);
+            throw databaseError(e);
         }
     }
 
-    /** UPDATE: store the new balance of an account. */
-    public synchronized void saveBalance(String accountNumber, double balance) {
-        String sql = "UPDATE accounts SET balance = ? WHERE account_number = ?";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setDouble(1, balance);
-            ps.setString(2, accountNumber);
-            ps.executeUpdate();
-        } catch (SQLException e) {
-            printError(e);
-        }
-    }
-
-    /** READ: load every account. */
-    public synchronized List<Account> loadAccounts() {
+    /** READ: load every account (used when the server starts). */
+    public synchronized List<Account> loadAccounts() throws BankException {
         List<Account> accounts = new ArrayList<>();
-        String sql = "SELECT account_number, type, owner_name, pin, balance FROM accounts ORDER BY account_number";
+        String sql = "SELECT id, name, balance FROM accounts ORDER BY id";
         try (Statement statement = connection.createStatement();
              ResultSet rs = statement.executeQuery(sql)) {
             while (rs.next()) {
-                String number = rs.getString("account_number");
-                String owner = rs.getString("owner_name");
-                String pin = rs.getString("pin");
-                double balance = rs.getDouble("balance");
-
-                if (AccountType.valueOf(rs.getString("type")) == AccountType.SAVINGS) {
-                    accounts.add(new SavingsAccount(number, owner, pin, balance));
-                } else {
-                    accounts.add(new CheckingAccount(number, owner, pin, balance));
-                }
+                accounts.add(new Account(rs.getInt("id"), rs.getString("name"), rs.getDouble("balance")));
             }
         } catch (SQLException e) {
-            printError(e);
+            throw databaseError(e);
         }
         return accounts;
     }
 
     // ---------------- Transactions ----------------
 
-    /** CREATE: insert one transaction record. */
-    public synchronized void saveTransaction(Transaction transaction) {
-        String sql = "INSERT INTO transactions (id, type, from_account, to_account, amount, status, note, created_at) "
-                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setInt(1, transaction.getId());
-            ps.setString(2, transaction.getType().name());
-            ps.setString(3, transaction.getFromAccount());
-            ps.setString(4, transaction.getToAccount());
-            ps.setDouble(5, transaction.getAmount());
-            ps.setString(6, transaction.getStatus().name());
-            ps.setString(7, transaction.getNote());
-            ps.setTimestamp(8, Timestamp.valueOf(transaction.getTime()));
-            ps.executeUpdate();
-        } catch (SQLException e) {
-            printError(e);
-        }
-    }
+    /**
+     * Saves one transaction AND the new balance of every account it changed (VARARGS).
+     * Both steps are one database transaction: either everything is saved or nothing.
+     * src is null for a deposit, dest is null for a withdrawal.
+     */
+    public synchronized void record(TransactionType type, Integer src, Integer dest, double amount,
+                                    Account... changedAccounts) throws BankException {
+        String updateSql = "UPDATE accounts SET balance = ? WHERE id = ?";
+        String insertSql = "INSERT INTO transactions (src, dest, amount, type, timestamp) VALUES (?, ?, ?, ?, ?)";
+        try {
+            connection.setAutoCommit(false);
+            try (PreparedStatement update = connection.prepareStatement(updateSql);
+                 PreparedStatement insert = connection.prepareStatement(insertSql)) {
 
-    /** READ: load the whole transaction history. */
-    public synchronized List<Transaction> loadTransactions() {
-        List<Transaction> transactions = new ArrayList<>();
-        String sql = "SELECT id, type, from_account, to_account, amount, status, note, created_at "
-                + "FROM transactions ORDER BY id";
-        try (Statement statement = connection.createStatement();
-             ResultSet rs = statement.executeQuery(sql)) {
-            while (rs.next()) {
-                transactions.add(new Transaction(
-                        rs.getInt("id"),
-                        TransactionType.valueOf(rs.getString("type")),
-                        rs.getString("from_account"),
-                        rs.getString("to_account"),
-                        rs.getDouble("amount"),
-                        TransactionStatus.valueOf(rs.getString("status")),
-                        rs.getString("note"),
-                        rs.getTimestamp("created_at").toLocalDateTime()));
+                for (Account account : changedAccounts) {            // UPDATE the balances
+                    update.setDouble(1, account.getBalance());
+                    update.setInt(2, account.getId());
+                    update.executeUpdate();
+                }
+
+                setNullableInt(insert, 1, src);                      // INSERT the history row
+                setNullableInt(insert, 2, dest);
+                insert.setDouble(3, amount);
+                insert.setString(4, type.name());
+                insert.setLong(5, Instant.now().getEpochSecond());
+                insert.executeUpdate();
+
+                connection.commit();
+            } catch (SQLException e) {
+                connection.rollback();
+                throw e;
+            } finally {
+                connection.setAutoCommit(true);
             }
         } catch (SQLException e) {
-            printError(e);
+            throw databaseError(e);
         }
-        return transactions;
     }
 
-    // ---------------- Closing ----------------
+    /** READ: all transactions where the account is the source or the destination. */
+    public synchronized List<Transaction> loadHistory(int accountId) throws BankException {
+        List<Transaction> history = new ArrayList<>();
+        String sql = "SELECT id, src, dest, amount, type, timestamp FROM transactions "
+                + "WHERE src = ? OR dest = ? ORDER BY id";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setInt(1, accountId);
+            ps.setInt(2, accountId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    history.add(new Transaction(
+                            rs.getInt("id"),
+                            getNullableInt(rs, "src"),
+                            getNullableInt(rs, "dest"),
+                            rs.getDouble("amount"),
+                            TransactionType.valueOf(rs.getString("type")),
+                            rs.getLong("timestamp")));
+                }
+            }
+        } catch (SQLException e) {
+            throw databaseError(e);
+        }
+        return history;
+    }
+
+    // ---------------- Closing and helpers ----------------
 
     public synchronized void close() {
         try {
             connection.close();
         } catch (SQLException e) {
-            printError(e);
+            System.out.println("Database error while closing: " + e.getMessage());
         }
     }
 
-    private void printError(SQLException e) {
-        System.out.println("Database error: " + e.getMessage());
+    private static void setNullableInt(PreparedStatement ps, int index, Integer value) throws SQLException {
+        if (value == null) {
+            ps.setNull(index, Types.INTEGER);
+        } else {
+            ps.setInt(index, value);
+        }
+    }
+
+    private static Integer getNullableInt(ResultSet rs, String column) throws SQLException {
+        int value = rs.getInt(column);
+        return rs.wasNull() ? null : value;
+    }
+
+    private static BankException databaseError(SQLException e) {
+        return new BankException("Database error: " + e.getMessage());
     }
 }
