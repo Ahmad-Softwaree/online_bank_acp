@@ -2,7 +2,8 @@
 
 Final project for **Advanced Computer Programming (ACP)** – Project 3 of the
 assignment sheet. A console-based (no GUI) banking **server** that many
-**clients** connect to at the same time over TCP sockets. Accounts and
+**clients** connect to at the same time over TCP sockets. Every customer has a
+username and password, and can only see and use his own account. Accounts and
 transactions are stored in MySQL with JDBC, and every balance change is
 thread-safe.
 
@@ -40,50 +41,85 @@ java -cp "out;lib\*" bank.client.ClientSimulator 10 20
 The server listens on port 5000 (change it with `BankServer 6000`; clients take
 `BankClient localhost 6000`).
 
-## Protocol
+> **If you ran an older version of this project:** its `online_bank` database
+> has accounts without passwords, so the server refuses to start and tells you
+> to run `DROP DATABASE online_bank;` in MySQL first.
 
-One command per line. The server answers with one or more lines; the last line
-always starts with `OK` or `ERROR`. Commands are not case sensitive.
+## How a customer uses the bank
+
+When a client connects he must **log in** or **create an account** first. Nothing
+else works before that.
+
+```
+Please log in or create an account:
+  LOGIN <username> <password>
+  REGISTER <username> <password>
+  HELP   (shows this list again)
+  QUIT
+```
+
+After a successful `LOGIN` or `REGISTER` the bank shows the options:
 
 | Command | Meaning | Example reply |
 |---------|---------|---------------|
-| `CREATE <name> <balance>` | open an account, the server gives it an id | `OK Account created. ID: 1` |
-| `DEPOSIT <id> <amount>` | add money | `OK New balance: 700.00` |
-| `WITHDRAW <id> <amount>` | take money out (not more than the balance) | `OK New balance: 600.00` |
-| `TRANSFER <from> <to> <amount>` | move money between two accounts | `OK Transferred 50.00 from 1 to 2` |
-| `BALANCE <id>` | show the balance | `OK Balance: 550.00` |
-| `HISTORY <id>` | all transactions of the account, from the database | `#3 2026-12-03 13:24:51 TRANSFER 1 -> 2 50.00` then `OK 1 transaction(s)` |
+| `DEPOSIT <amount>` | add money to my account | `OK New balance: 700.00` |
+| `WITHDRAW <amount>` | take money out (not more than my balance) | `OK New balance: 600.00` |
+| `TRANSFER <username> <amount>` | send money to another user | `OK Transferred 50.00 to sara` |
+| `BALANCE` | show **my** balance | `OK Balance: 550.00` |
+| `HISTORY` | **my** transactions, from the database | `#3 2026-12-03 13:24:51 TRANSFER  sent 50.00 to sara` |
+| `PROFILE` | all my data: account id, username, balance, number of transactions | `Username : john ...` |
+| `UPDATE USERNAME <newUsername>` | change my username (must be unique) | `OK Username changed to johnny` |
+| `UPDATE PASSWORD <current> <new>` | change my password | `OK Password changed` |
+| `HELP` (or `MENU`) | show this list again – works at any time, also before login | the list, then `OK Type one of the commands above` |
+| `LOGOUT` | go back to the login step | `OK Logged out` |
 | `QUIT` | close the connection | `OK Goodbye` |
 
-Example session:
+Example:
 
 ```
-> CREATE John 500
-OK Account created. ID: 1
-> DEPOSIT 1 200
-OK New balance: 700.00
-> WITHDRAW 1 1000
-ERROR Insufficient funds in account 1
+> REGISTER john secret1
+OK Account created. You are now logged in as john
+> DEPOSIT 500
+OK New balance: 500.00
+> TRANSFER sara 120.50
+OK Transferred 120.50 to sara
+> BALANCE
+OK Balance: 379.50
 ```
 
-**Validation:** unknown commands, wrong number of arguments, non-numeric ids or
-amounts, more than 2 decimals, zero or negative amounts, unknown accounts,
-transfer to the same account, empty names and overdrafts all return an `ERROR`
-line and never stop the server.
+### Rules
+
+- **Usernames** are unique, 3-20 characters (letters, digits, `_`), and not case
+  sensitive (`John` and `john` are the same user; they are stored in lower case).
+- **Passwords** are 4-30 characters without spaces.
+- **Privacy:** no command takes an account id, so a customer can only read or
+  change **his own** account. `BALANCE john` and `HISTORY 1` are refused. The
+  only thing another user can do to you is send you money, and you see it in
+  your own history.
+- After **5 wrong passwords** in one connection, the server disconnects the client.
+- Passwords are stored only as a salted PBKDF2 hash (never as text) and are
+  hidden in the server log.
+- Amounts: a number with at most 2 decimals (`50`, `50.25`).
+- Every reply ends with a line that starts with `OK` or `ERROR`. Wrong input
+  (unknown command, wrong number of arguments, invalid amount, unknown user,
+  not enough money, ...) returns an `ERROR` line and never stops the server.
 
 ## Database (JDBC)
 
-The two tables from the assignment (written for MySQL: `AUTOINCREMENT` becomes
+The two tables from the assignment, written for MySQL (`AUTOINCREMENT` becomes
 `AUTO_INCREMENT`). They are created by `Database.java` if they do not exist.
 
 ```sql
-CREATE TABLE accounts(id INTEGER PRIMARY KEY AUTO_INCREMENT, name TEXT, balance REAL);
+CREATE TABLE accounts(id INTEGER PRIMARY KEY AUTO_INCREMENT, name VARCHAR(20) NOT NULL UNIQUE,
+                      password VARCHAR(100) NOT NULL, balance REAL);
 CREATE TABLE transactions(id INTEGER PRIMARY KEY AUTO_INCREMENT, src INTEGER, dest INTEGER,
                           amount REAL, type TEXT, timestamp INTEGER);
 ```
 
-- `type` is `DEPOSIT`, `WITHDRAW` or `TRANSFER`.
-- `src` is empty (NULL) for a deposit and `dest` is empty for a withdrawal.
+- In `accounts`, the column `name` is the **username** and is `UNIQUE`; the
+  `password` column was added for the login (it holds `salt:hash`).
+- `type` is `DEPOSIT`, `WITHDRAW` or `TRANSFER`. `src` is empty (NULL) for a
+  deposit and `dest` is empty for a withdrawal.
 - `timestamp` is seconds since 1970. Only successful operations are stored.
 - A balance change and its transaction row are saved together in one database
   transaction (`commit` / `rollback`).
@@ -95,17 +131,19 @@ To start again with a fresh bank, run `DROP DATABASE online_bank;` in MySQL.
 | Requirement from the assignment | Where it is done |
 |---------------------------------|------------------|
 | Clients connect to a banking server | `BankServer` (`ServerSocket`) and `BankClient` (`Socket`) |
+| Account creation, deposits, withdrawals, transfers | `REGISTER`, `DEPOSIT`, `WITHDRAW`, `TRANSFER` |
 | 1. Concurrent access by multiple clients | one thread per client (`ClientHandler` + cached thread pool); `ClientSimulator` proves it with many clients at once |
 | 2. Safe deposits, withdrawals, transfers | a `ReentrantLock` per `Account`; transfers lock the smaller id first (no deadlock); the simulator checks that no money is lost |
 | 3. DB-backed transaction history | `Database.record()` saves, `Database.loadHistory()` reads, command `HISTORY` |
 | 4. Error handling and validation | `BankException` classes + `CommandProcessor` input checks |
-| Database schema | exactly the two tables above |
-| Protocol example | `CREATE`, `DEPOSIT`, `WITHDRAW`, `TRANSFER`, `BALANCE`, `HISTORY`, `QUIT` |
+| Database schema | the two tables above (plus the `password` column and a `UNIQUE` username) |
+| Protocol | `DEPOSIT`, `WITHDRAW`, `TRANSFER`, `BALANCE`, `HISTORY`, `QUIT`; `CREATE <name> <balance>` was replaced by `REGISTER`/`LOGIN`, and the account id is now the logged-in user |
 
 ## Project structure
 
 ```
 Online Banking Transaction Simulator/
+├── run.bat                 build + server (own window) + one client: everything in one command
 ├── build.bat               compile everything into "out"
 ├── run-server.bat          build + start the server
 ├── run-client.bat          start one customer
@@ -117,18 +155,19 @@ Online Banking Transaction Simulator/
 └── src/bank/
     ├── server/
     │   ├── BankServer.java         accepts connections, one thread per client
-    │   └── CommandProcessor.java   reads a command line, calls the bank, builds the reply
+    │   └── CommandProcessor.java   one per client: remembers who is logged in, runs the commands
     ├── client/
     │   ├── BankClient.java         console client (you type commands)
-    │   ├── ClientSimulator.java    many automatic clients + money check
+    │   ├── ClientSimulator.java    many automatic customers + money check
     │   └── BankConnection.java     one socket connection (used by both)
     ├── service/
-    │   ├── Bank.java               create / deposit / withdraw / transfer / history rules
+    │   ├── Bank.java               register / login / update / deposit / withdraw / transfer rules
+    │   ├── PasswordHasher.java     salted password hashing
     │   └── Repository.java         generic store Repository<T>
     ├── database/
     │   └── Database.java           all JDBC code (MySQL)
     ├── model/
-    │   ├── Account.java            id, name, balance, lock
+    │   ├── Account.java            id, username, password hash, balance, lock
     │   ├── Transaction.java        one history row
     │   ├── TransactionType.java    enum: DEPOSIT, WITHDRAW, TRANSFER
     │   └── Identifiable.java       interface: "has an id"
@@ -155,14 +194,15 @@ Online Banking Transaction Simulator/
 | 03 | Inner class | `ClientHandler` in `BankServer`, `CustomerTask` in `ClientSimulator` |
 | 03 | Varargs | `Database.record(..., Account... changedAccounts)` |
 | 04 | Threads / `Runnable` | `ClientHandler`, `CustomerTask` |
+| 04 | `synchronized` | `Database` methods, `Repository`, `Bank.usernameLock` (unique usernames) |
 | 04 | `ReentrantLock` | every `Account` has its own lock |
 | 04 | Deadlock prevention | `Bank.transfer()` locks the smaller account id first |
 | 05 | Executor framework (thread pools) | `Executors.newCachedThreadPool()` in the server, `newFixedThreadPool()` in the simulator |
-| 05 | Atomic variables | success / failed / net-change counters in `ClientSimulator`, client counter in `BankServer` |
+| 05 | Atomic variables, concurrent collections | counters in `ClientSimulator`, `ConcurrentHashMap` of usernames in `Bank` |
 | 05 | Race condition prevention | the "Money is consistent" check at the end of the simulation |
 | 06 | JDBC driver, `DriverManager`, `Connection` | `Database.connect()` |
 | 06 | `Statement`, `ResultSet` | `createTables()`, `loadAccounts()` |
-| 06 | `PreparedStatement` (INSERT / UPDATE / SELECT) | `insertAccount()`, `record()`, `loadHistory()` |
+| 06 | `PreparedStatement` (INSERT / UPDATE / SELECT) | `insertAccount()`, `updateUsername()`, `updatePassword()`, `record()`, `loadHistory()` |
 | 06 | `SQLException`, try-with-resources | every method of `Database` |
 | 07 | `ServerSocket`, `Socket`, ports | `BankServer`, `BankConnection` |
 | 07 | Multi-threaded server (one thread per client) | `BankServer.ClientHandler` |

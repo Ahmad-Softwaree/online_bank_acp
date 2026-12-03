@@ -27,11 +27,12 @@ public class BankClient {
              Scanner keyboard = new Scanner(System.in)) {
 
             System.out.println("Connected to the bank at " + host + ":" + port);
-            System.out.println("Commands:");
-            System.out.println("  CREATE <name> <balance>       DEPOSIT <id> <amount>");
-            System.out.println("  WITHDRAW <id> <amount>        TRANSFER <fromId> <toId> <amount>");
-            System.out.println("  BALANCE <id>                  HISTORY <id>");
+            System.out.println("Please log in or create an account:");
+            System.out.println("  LOGIN <username> <password>");
+            System.out.println("  REGISTER <username> <password>");
+            System.out.println("  HELP   (shows the list again, at any time)");
             System.out.println("  QUIT");
+            System.out.println("(after you log in, the bank shows you the options)");
 
             while (true) {
                 System.out.print("> ");
@@ -53,7 +54,8 @@ public class BankClient {
 
         } catch (IOException e) {
             System.out.println("Connection problem: " + e.getMessage());
-            System.out.println("Is the server running? (run-server.bat)");
+            System.out.println("The server may be stopped (run-server.bat), or it closed your connection.");
+            System.out.println("Start the client again to continue.");
         }
     }
 }

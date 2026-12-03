@@ -3,7 +3,6 @@ package bank.model;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
-import java.util.Locale;
 
 /**
  * One row of the "transactions" table. It never changes after it is created.
@@ -31,17 +30,27 @@ public class Transaction {
         this.timestamp = timestamp;
     }
 
-    @Override
-    public String toString() {
-        String accounts;
-        if (type == TransactionType.DEPOSIT) {
-            accounts = "to " + dest;
-        } else if (type == TransactionType.WITHDRAW) {
-            accounts = "from " + src;
-        } else {
-            accounts = src + " -> " + dest;
-        }
-        return String.format(Locale.US, "#%d %s %s %s %.2f",
-                id, TIME_FORMAT.format(Instant.ofEpochSecond(timestamp)), type, accounts, amount);
+    public int getId() {
+        return id;
+    }
+
+    public Integer getSrc() {
+        return src;
+    }
+
+    public Integer getDest() {
+        return dest;
+    }
+
+    public double getAmount() {
+        return amount;
+    }
+
+    public TransactionType getType() {
+        return type;
+    }
+
+    public String getTimeText() {
+        return TIME_FORMAT.format(Instant.ofEpochSecond(timestamp));
     }
 }

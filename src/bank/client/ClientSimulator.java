@@ -13,16 +13,18 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Simulates many online customers using the bank AT THE SAME TIME.
- * Every simulated customer is a thread with its OWN connection to the server
- * and sends random DEPOSIT / WITHDRAW / TRANSFER commands to the same few accounts.
- * At the end it checks that no money was lost or created by mistake.
+ * Every simulated customer is a new user (own username and password) and a thread
+ * with its OWN connection: it logs in, deposits money, and then sends random
+ * DEPOSIT / WITHDRAW / TRANSFER commands (transfers go to the other customers).
+ * At the end it logs in as every customer and checks that no money was lost or
+ * created by mistake.
  *
  * Usage: java bank.client.ClientSimulator [customers] [operationsEach] [host] [port]
  */
 public class ClientSimulator {
 
-    private static final int ACCOUNT_COUNT = 5;
-    private static final int START_BALANCE = 1000;
+    private static final int START_DEPOSIT = 1000;
+    private static final String PASSWORD = "pass1234";
 
     private final String host;
     private final int port;
@@ -30,7 +32,7 @@ public class ClientSimulator {
     // Atomic variables: safe counters shared by all threads
     private final AtomicInteger successCount = new AtomicInteger();
     private final AtomicInteger failedCount = new AtomicInteger();
-    private final AtomicLong netChange = new AtomicLong(); // deposits - withdrawals
+    private final AtomicLong netChange = new AtomicLong(); // all deposits - all withdrawals
 
     public ClientSimulator(String host, int port) {
         this.host = host;
@@ -44,8 +46,8 @@ public class ClientSimulator {
             String host = (args.length > 2) ? args[2] : "localhost";
             int port = (args.length > 3) ? Integer.parseInt(args[3]) : 5000;
 
-            if (customers < 1 || customers > 100 || operations < 1 || operations > 1000) {
-                System.out.println("Use 1-100 customers and 1-1000 operations each.");
+            if (customers < 2 || customers > 100 || operations < 1 || operations > 1000) {
+                System.out.println("Use 2-100 customers and 1-1000 operations each.");
                 return;
             }
             new ClientSimulator(host, port).run(customers, operations);
@@ -56,32 +58,44 @@ public class ClientSimulator {
     }
 
     public void run(int customers, int operationsEach) {
-        try (BankConnection setup = new BankConnection(host, port)) {
-
-            // 1. Create a few accounts that all customers will share
-            List<Integer> accountIds = new ArrayList<>();
-            for (int i = 1; i <= ACCOUNT_COUNT; i++) {
-                String reply = setup.sendForStatus("CREATE Sim-" + i + " " + START_BALANCE);
-                accountIds.add((int) lastNumber(reply));
+        try {
+            // 1. Create the customers (usernames are unique: they contain a run number)
+            String prefix = "sim" + (System.currentTimeMillis() % 1_000_000) + "_";
+            List<String> usernames = new ArrayList<>();
+            for (int i = 1; i <= customers; i++) {
+                String username = prefix + i;
+                try (BankConnection connection = new BankConnection(host, port)) {
+                    String reply = connection.sendForStatus("REGISTER " + username + " " + PASSWORD);
+                    if (!reply.startsWith("OK")) {
+                        System.out.println("Cannot create " + username + ": " + reply);
+                        return;
+                    }
+                }
+                usernames.add(username);
             }
-            System.out.println("Created accounts " + accountIds + " with " + START_BALANCE + " each.");
-            double totalBefore = totalBalance(setup, accountIds);
+            System.out.println("Created " + customers + " customers: " + prefix + "1 ... " + prefix + customers);
 
             // 2. Start all customers at the same time
             long startTime = System.currentTimeMillis();
             ExecutorService pool = Executors.newFixedThreadPool(customers);
-            for (int i = 1; i <= customers; i++) {
-                pool.submit(new CustomerTask("Customer-" + i, accountIds, operationsEach));
+            for (int i = 0; i < customers; i++) {
+                pool.submit(new CustomerTask(usernames.get(i), usernames, operationsEach));
             }
             pool.shutdown();
-            if (!pool.awaitTermination(2, TimeUnit.MINUTES)) {
+            if (!pool.awaitTermination(3, TimeUnit.MINUTES)) {
                 System.out.println("Warning: some customers did not finish in time.");
             }
             long duration = System.currentTimeMillis() - startTime;
 
-            // 3. Check the money
-            double expected = totalBefore + netChange.get();
-            double actual = totalBalance(setup, accountIds);
+            // 3. Log in as every customer and add up the money
+            double actual = 0;
+            for (String username : usernames) {
+                try (BankConnection connection = new BankConnection(host, port)) {
+                    connection.sendForStatus("LOGIN " + username + " " + PASSWORD);
+                    actual += lastNumber(connection.sendForStatus("BALANCE"));
+                }
+            }
+            double expected = netChange.get(); // every account started with 0
 
             System.out.println();
             System.out.println("---------- Simulation Result ----------");
@@ -89,9 +103,8 @@ public class ClientSimulator {
             System.out.println("Successful            : " + successCount.get());
             System.out.println("Failed (refused)      : " + failedCount.get());
             System.out.println("Time                  : " + duration + " ms");
-            System.out.println("Total money before    : " + money(totalBefore));
-            System.out.println("Expected total after  : " + money(expected));
-            System.out.println("Actual total after    : " + money(actual));
+            System.out.println("Expected total money  : " + money(expected));
+            System.out.println("Actual total money    : " + money(actual));
             System.out.println("Money is consistent   : " + (Math.abs(expected - actual) < 0.001 ? "YES" : "NO"));
 
         } catch (IOException e) {
@@ -100,14 +113,6 @@ public class ClientSimulator {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-    }
-
-    private double totalBalance(BankConnection connection, List<Integer> accountIds) throws IOException {
-        double total = 0;
-        for (int id : accountIds) {
-            total += lastNumber(connection.sendForStatus("BALANCE " + id));
-        }
-        return total;
     }
 
     /** Reads the number at the end of a reply such as "OK Balance: 1250.00". */
@@ -125,13 +130,13 @@ public class ClientSimulator {
      */
     private class CustomerTask implements Runnable {
 
-        private final String customerName;
-        private final List<Integer> accountIds;
+        private final String username;
+        private final List<String> allUsernames;
         private final int operations;
 
-        CustomerTask(String customerName, List<Integer> accountIds, int operations) {
-            this.customerName = customerName;
-            this.accountIds = accountIds;
+        CustomerTask(String username, List<String> allUsernames, int operations) {
+            this.username = username;
+            this.allUsernames = allUsernames;
             this.operations = operations;
         }
 
@@ -140,50 +145,54 @@ public class ClientSimulator {
             ThreadLocalRandom random = ThreadLocalRandom.current();
 
             try (BankConnection connection = new BankConnection(host, port)) {
+                if (!connection.sendForStatus("LOGIN " + username + " " + PASSWORD).startsWith("OK")) {
+                    System.out.println("[" + username + "] could not log in");
+                    return;
+                }
+
+                // Every customer starts by putting some money in his account
+                send(connection, "DEPOSIT " + START_DEPOSIT, START_DEPOSIT);
+
                 for (int i = 0; i < operations; i++) {
-                    int account = randomAccount(random);
                     int amount = random.nextInt(1, 21) * 10; // 10, 20, ... 200
                     int choice = random.nextInt(3);
 
-                    String command;
                     if (choice == 0) {
-                        command = "DEPOSIT " + account + " " + amount;
+                        send(connection, "DEPOSIT " + amount, amount);
                     } else if (choice == 1) {
-                        command = "WITHDRAW " + account + " " + amount;
+                        send(connection, "WITHDRAW " + amount, -amount);
                     } else {
-                        int other = randomAccount(random);
-                        while (other == account) {
-                            other = randomAccount(random);
-                        }
-                        command = "TRANSFER " + account + " " + other + " " + amount;
+                        send(connection, "TRANSFER " + randomOtherUser(random) + " " + amount, 0);
                     }
-
-                    String reply = connection.sendForStatus(command);
-                    if (reply.startsWith("OK")) {
-                        successCount.incrementAndGet();
-                        if (choice == 0) {
-                            netChange.addAndGet(amount);
-                        } else if (choice == 1) {
-                            netChange.addAndGet(-amount);
-                        }
-                    } else {
-                        failedCount.incrementAndGet();
-                    }
-                    System.out.println("[" + customerName + "] " + command + "  ->  " + reply);
-
                     Thread.sleep(random.nextInt(5, 20)); // the customer "thinks" for a moment
                 }
                 connection.sendForStatus("QUIT");
 
             } catch (IOException e) {
-                System.out.println("[" + customerName + "] connection problem: " + e.getMessage());
+                System.out.println("[" + username + "] connection problem: " + e.getMessage());
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
         }
 
-        private int randomAccount(ThreadLocalRandom random) {
-            return accountIds.get(random.nextInt(accountIds.size()));
+        /** Sends one command; if the bank accepts it, the total money changes by moneyChange. */
+        private void send(BankConnection connection, String command, int moneyChange) throws IOException {
+            String reply = connection.sendForStatus(command);
+            if (reply.startsWith("OK")) {
+                successCount.incrementAndGet();
+                netChange.addAndGet(moneyChange); // a transfer only moves money: change is 0
+            } else {
+                failedCount.incrementAndGet();
+            }
+            System.out.println("[" + username + "] " + command + "  ->  " + reply);
+        }
+
+        private String randomOtherUser(ThreadLocalRandom random) {
+            String other = username;
+            while (other.equals(username)) {
+                other = allUsernames.get(random.nextInt(allUsernames.size()));
+            }
+            return other;
         }
     }
 }

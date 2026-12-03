@@ -27,13 +27,13 @@ public class BankServer {
     private static final int IDLE_TIMEOUT_MS = 5 * 60 * 1000; // disconnect clients silent for 5 minutes
 
     private final int port;
-    private final CommandProcessor processor;
+    private final Bank bank;
     private final ExecutorService clientPool = Executors.newCachedThreadPool();
     private final AtomicInteger clientCounter = new AtomicInteger();
 
     public BankServer(Bank bank, int port) {
         this.port = port;
-        this.processor = new CommandProcessor(bank);
+        this.bank = bank;
     }
 
     public static void main(String[] args) {
@@ -82,13 +82,15 @@ public class BankServer {
     }
 
     /**
-     * Talks to one client (member INNER CLASS: it can use the server's processor).
+     * Talks to one client (member INNER CLASS: it can use the server's bank).
      * Reads one command per line, sends the reply, until the client sends QUIT.
+     * Each client has its own CommandProcessor, which remembers who is logged in.
      */
     private class ClientHandler implements Runnable {
 
         private final Socket socket;
         private final int number;
+        private final CommandProcessor processor = new CommandProcessor(bank);
 
         ClientHandler(Socket socket, int number) {
             this.socket = socket;
@@ -127,7 +129,13 @@ public class BankServer {
                         reply = "ERROR Internal server error";
                     }
                     out.println(reply);
-                    log(line + "  ->  " + reply.substring(reply.lastIndexOf('\n') + 1));
+                    // passwords are never written to the log
+                    log("[" + processor.who() + "] " + processor.describeForLog(line)
+                            + "  ->  " + reply.substring(reply.lastIndexOf('\n') + 1));
+
+                    if (processor.shouldClose()) { // too many wrong passwords
+                        break;
+                    }
                 }
             } catch (IOException e) {
                 log("connection problem: " + e.getMessage());

@@ -20,10 +20,13 @@ import java.util.Properties;
 
 /**
  * All JDBC code of the project is in this one class.
- * It uses the two tables required by the assignment:
+ * It uses the two tables of the assignment:
  *
- *   accounts(id, name, balance)
+ *   accounts(id, name, balance)  + a password column
  *   transactions(id, src, dest, amount, type, timestamp)
+ *
+ * In "accounts", the column "name" holds the username (it is UNIQUE).
+ * The password is never stored as plain text, only as a salted hash.
  *
  * Every method is synchronized because one Connection is shared by all the
  * client threads, and a Connection must be used by one thread at a time.
@@ -64,17 +67,20 @@ public class Database {
         }
     }
 
-    private void createTables(String databaseName) throws SQLException {
+    private void createTables(String databaseName) throws SQLException, BankException {
         if (databaseName == null || !databaseName.matches("\\w+")) {
             throw new SQLException("invalid database name in db.properties");
         }
         try (Statement statement = connection.createStatement()) {
             statement.executeUpdate("CREATE DATABASE IF NOT EXISTS " + databaseName);
             statement.execute("USE " + databaseName);
+            checkNotOldVersion(statement, databaseName);
+
             statement.executeUpdate(
                     "CREATE TABLE IF NOT EXISTS accounts("
                     + "id INTEGER PRIMARY KEY AUTO_INCREMENT, "
-                    + "name TEXT, "
+                    + "name VARCHAR(20) NOT NULL UNIQUE, "     // the username
+                    + "password VARCHAR(100) NOT NULL, "       // salted hash
                     + "balance REAL)");
             statement.executeUpdate(
                     "CREATE TABLE IF NOT EXISTS transactions("
@@ -87,14 +93,32 @@ public class Database {
         }
     }
 
+    /** An older version of this project had no password column: do not mix the two. */
+    private void checkNotOldVersion(Statement statement, String databaseName) throws SQLException, BankException {
+        boolean tableExists;
+        try (ResultSet rs = statement.executeQuery("SHOW TABLES LIKE 'accounts'")) {
+            tableExists = rs.next();
+        }
+        if (!tableExists) {
+            return;
+        }
+        try (ResultSet rs = statement.executeQuery("SHOW COLUMNS FROM accounts LIKE 'password'")) {
+            if (!rs.next()) {
+                throw new BankException("The database '" + databaseName + "' was made by an older version "
+                        + "of this project (accounts without passwords). Run  DROP DATABASE "
+                        + databaseName + ";  in MySQL and start the server again.");
+            }
+        }
+    }
+
     // ---------------- Accounts ----------------
 
-    /** CREATE: insert a new account and return the id that MySQL gave it. */
-    public synchronized int insertAccount(String name, double balance) throws BankException {
-        String sql = "INSERT INTO accounts (name, balance) VALUES (?, ?)";
+    /** CREATE: insert a new account (balance 0) and return the id that MySQL gave it. */
+    public synchronized int insertAccount(String username, String passwordHash) throws BankException {
+        String sql = "INSERT INTO accounts (name, password, balance) VALUES (?, ?, 0)";
         try (PreparedStatement ps = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
-            ps.setString(1, name);
-            ps.setDouble(2, balance);
+            ps.setString(1, username);
+            ps.setString(2, passwordHash);
             ps.executeUpdate();
             try (ResultSet keys = ps.getGeneratedKeys()) {
                 keys.next();
@@ -105,14 +129,39 @@ public class Database {
         }
     }
 
+    /** UPDATE: change the username of an account. */
+    public synchronized void updateUsername(int id, String newUsername) throws BankException {
+        String sql = "UPDATE accounts SET name = ? WHERE id = ?";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, newUsername);
+            ps.setInt(2, id);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw databaseError(e);
+        }
+    }
+
+    /** UPDATE: change the (hashed) password of an account. */
+    public synchronized void updatePassword(int id, String newPasswordHash) throws BankException {
+        String sql = "UPDATE accounts SET password = ? WHERE id = ?";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, newPasswordHash);
+            ps.setInt(2, id);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw databaseError(e);
+        }
+    }
+
     /** READ: load every account (used when the server starts). */
     public synchronized List<Account> loadAccounts() throws BankException {
         List<Account> accounts = new ArrayList<>();
-        String sql = "SELECT id, name, balance FROM accounts ORDER BY id";
+        String sql = "SELECT id, name, password, balance FROM accounts ORDER BY id";
         try (Statement statement = connection.createStatement();
              ResultSet rs = statement.executeQuery(sql)) {
             while (rs.next()) {
-                accounts.add(new Account(rs.getInt("id"), rs.getString("name"), rs.getDouble("balance")));
+                accounts.add(new Account(rs.getInt("id"), rs.getString("name"),
+                        rs.getString("password"), rs.getDouble("balance")));
             }
         } catch (SQLException e) {
             throw databaseError(e);

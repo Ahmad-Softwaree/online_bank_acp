@@ -4,7 +4,7 @@ import bank.exception.InsufficientFundsException;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * A bank account: id, owner name and balance (the "accounts" table).
+ * A bank account: id, username, password hash and balance (the "accounts" table).
  * The balance is private and can only change through deposit() and
  * withdraw() (ENCAPSULATION). Each account has its own lock, so many
  * client threads can use the same account safely.
@@ -12,14 +12,16 @@ import java.util.concurrent.locks.ReentrantLock;
 public class Account implements Identifiable {
 
     private final int id;
-    private final String name;
+    private volatile String username;      // can be changed by its owner
+    private volatile String passwordHash;  // "salt:hash", never the real password
     private double balance;
 
     private final ReentrantLock lock = new ReentrantLock();
 
-    public Account(int id, String name, double balance) {
+    public Account(int id, String username, String passwordHash, double balance) {
         this.id = id;
-        this.name = name;
+        this.username = username;
+        this.passwordHash = passwordHash;
         this.balance = balance;
     }
 
@@ -37,7 +39,7 @@ public class Account implements Identifiable {
         lock.lock();
         try {
             if (amount > balance) {
-                throw new InsufficientFundsException(id);
+                throw new InsufficientFundsException();
             }
             balance = roundToCents(balance - amount);
         } finally {
@@ -74,8 +76,20 @@ public class Account implements Identifiable {
         return id;
     }
 
-    public String getName() {
-        return name;
+    public String getUsername() {
+        return username;
+    }
+
+    public void setUsername(String username) {
+        this.username = username;
+    }
+
+    public String getPasswordHash() {
+        return passwordHash;
+    }
+
+    public void setPasswordHash(String passwordHash) {
+        this.passwordHash = passwordHash;
     }
 
     public double getBalance() {
