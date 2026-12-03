@@ -10,6 +10,14 @@ thread-safe.
 
 Requires Java 17 or newer and MySQL running on this computer.
 
+**Quickest way (one command):** write your MySQL password in `db.properties`
+(after `db.password=`), then run `.\run.bat` in a terminal in this folder (or
+double-click it). It builds the project, starts the server in its own window and
+opens one customer in your terminal. For more customers, run `run-client.bat`
+in other windows. Close the "Bank Server" window to stop the server.
+
+Or step by step:
+
 1. Open `db.properties` and write your MySQL password after `db.password=`.
 2. Double-click **`run-server.bat`** and leave that window open.
    It builds the project, connects to MySQL (the database `online_bank` and its
