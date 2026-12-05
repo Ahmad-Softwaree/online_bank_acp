@@ -16,20 +16,26 @@ import java.util.concurrent.ConcurrentHashMap;
  * The bank: keeps all accounts and performs every operation.
  * All methods are safe to call from many client threads at the same time,
  * and every change is saved in the database.
+ *
+ * How it is organised:
+ *  - the accounts live in memory (fast) AND in MySQL (permanent);
+ *  - the Bank checks the rules, changes the memory, then saves to the database.
  */
 public class Bank {
 
     private static final double MAX_AMOUNT = 1_000_000_000;
 
     private final Database database;
-    private final Repository<Account> accounts = new Repository<>();
+    private final Repository<Account> accounts = new Repository<>();   // id -> account
 
     // username (lower case) -> account. Usernames are not case sensitive.
+    // ConcurrentHashMap is safe to read from many threads at once.
     private final Map<String, Account> usernames = new ConcurrentHashMap<>();
 
     // Held while a username is created or changed, so two clients can never take the same name.
     private final Object usernameLock = new Object();
 
+    /** Creates the bank and loads the accounts that were saved by the last run. */
     public Bank(Database database) throws BankException {
         this.database = database;
 
@@ -44,10 +50,12 @@ public class Bank {
 
     /** Creates a new account (balance 0). The username must be unique. */
     public Account register(String username, String password) throws BankException {
-        String name = checkUsername(username);
+        String name = checkUsername(username);   // validates and converts to lower case
         checkPassword(password);
         String hash = PasswordHasher.hash(password); // slow on purpose, so done before taking the lock
 
+        // Only one thread at a time may be inside this block: "is the name free?"
+        // and "save the name" must happen together, or two clients could both win.
         synchronized (usernameLock) {
             if (usernames.containsKey(name)) {
                 throw new BankException("Username '" + name + "' is already taken");
@@ -71,11 +79,12 @@ public class Bank {
         return account;
     }
 
+    /** Changes the username of account "id" to a new, free name. */
     public void changeUsername(int id, String newUsername) throws BankException {
         String name = checkUsername(newUsername);
         Account account = findAccount(id);
 
-        synchronized (usernameLock) {
+        synchronized (usernameLock) {            // same lock as register(): names stay unique
             String oldName = account.getUsername();
             if (name.equals(oldName)) {
                 throw new BankException("That is already your username");
@@ -83,13 +92,14 @@ public class Bank {
             if (usernames.containsKey(name)) {
                 throw new BankException("Username '" + name + "' is already taken");
             }
-            database.updateUsername(id, name);
-            usernames.remove(oldName.toLowerCase(Locale.ROOT));
+            database.updateUsername(id, name);                    // save first ...
+            usernames.remove(oldName.toLowerCase(Locale.ROOT));   // ... then update the memory
             usernames.put(name, account);
             account.setUsername(name);
         }
     }
 
+    /** Changes the password. The user must know the current one. */
     public void changePassword(int id, String currentPassword, String newPassword) throws BankException {
         Account account = findAccount(id);
         if (!PasswordHasher.matches(currentPassword, account.getPasswordHash())) {
@@ -104,6 +114,7 @@ public class Bank {
 
     // ---------------- Finding accounts ----------------
 
+    /** Finds an account by id, or throws AccountNotFoundException. */
     public Account findAccount(int id) throws AccountNotFoundException {
         Account account = accounts.findById(id);
         if (account == null) {
@@ -112,6 +123,7 @@ public class Bank {
         return account;
     }
 
+    /** Finds an account by username (not case sensitive), or throws AccountNotFoundException. */
     public Account findByUsername(String username) throws AccountNotFoundException {
         Account account = usernames.get(username.toLowerCase(Locale.ROOT));
         if (account == null) {
@@ -129,6 +141,7 @@ public class Bank {
         return (account == null) ? "?" : account.getUsername();
     }
 
+    /** The balance of account "id". */
     public double getBalance(int id) throws BankException {
         return findAccount(id).getBalance();
     }
@@ -143,19 +156,19 @@ public class Bank {
         checkAmount(amount);
         Account account = findAccount(id);
 
-        account.lock();
+        account.lock();                                  // nobody else can touch this account now
         try {
             double oldBalance = account.getBalance();
-            account.deposit(amount);
+            account.deposit(amount);                     // 1. change the memory
             try {
-                database.record(TransactionType.DEPOSIT, null, id, amount, account);
+                database.record(TransactionType.DEPOSIT, null, id, amount, account); // 2. save in MySQL
             } catch (BankException e) {
                 account.restoreBalance(oldBalance); // keep memory equal to the database
                 throw e;
             }
             return account.getBalance();
         } finally {
-            account.unlock();
+            account.unlock();                            // always release the lock
         }
     }
 
@@ -171,7 +184,7 @@ public class Bank {
             try {
                 database.record(TransactionType.WITHDRAW, id, null, amount, account);
             } catch (BankException e) {
-                account.restoreBalance(oldBalance);
+                account.restoreBalance(oldBalance);      // saving failed: undo the change
                 throw e;
             }
             return account.getBalance();
@@ -180,6 +193,7 @@ public class Bank {
         }
     }
 
+    /** Moves money from account srcId to account destId. */
     public void transfer(int srcId, int destId, double amount) throws BankException {
         checkAmount(amount);
         Account from = findAccount(srcId);
@@ -197,11 +211,12 @@ public class Bank {
         first.lock();
         second.lock();
         try {
-            double oldFrom = from.getBalance();
+            double oldFrom = from.getBalance();   // remember both balances, in case we must undo
             double oldTo = to.getBalance();
-            from.withdraw(amount);
+            from.withdraw(amount);                // throws if the sender has not enough money
             to.deposit(amount);
             try {
+                // One database transaction saves BOTH new balances and the history row.
                 database.record(TransactionType.TRANSFER, srcId, destId, amount, from, to);
             } catch (BankException e) {
                 from.restoreBalance(oldFrom);
@@ -209,7 +224,7 @@ public class Bank {
                 throw e;
             }
         } finally {
-            second.unlock();
+            second.unlock();                      // release in the opposite order
             first.unlock();
         }
     }
@@ -226,18 +241,21 @@ public class Bank {
 
     /** Returns the username in lower case, or throws if it is not allowed. */
     private String checkUsername(String username) throws BankException {
+        // regular expression: only letters, digits and _ ; length 3 to 20
         if (username == null || !username.matches("[A-Za-z0-9_]{3,20}")) {
             throw new BankException("Username must be 3-20 characters: letters, digits or underscore");
         }
         return username.toLowerCase(Locale.ROOT);
     }
 
+    /** Password must be 4-30 characters and contain no space. */
     private void checkPassword(String password) throws BankException {
         if (password == null || password.length() < 4 || password.length() > 30 || password.matches(".*\\s.*")) {
             throw new BankException("Password must be 4-30 characters without spaces");
         }
     }
 
+    /** An amount must be above zero and not absurdly large. */
     private void checkAmount(double amount) throws InvalidAmountException {
         if (Double.isNaN(amount) || amount <= 0) {
             throw new InvalidAmountException("Amount must be greater than zero");

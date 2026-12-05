@@ -41,6 +41,27 @@ java -cp "out;lib\*" bank.client.ClientSimulator 10 20
 The server listens on port 5000 (change it with `BankServer 6000`; clients take
 `BankClient localhost 6000`).
 
+### Without the `.bat` files (for example when the project was sent by email)
+
+Email services block zip files that contain `.bat` or `.jar` files, so the
+emailed version has neither. Do this once:
+
+1. Download the MySQL driver
+   <https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/9.7.0/mysql-connector-j-9.7.0.jar>
+   and put it in a folder named `lib` next to `src`.
+2. Write your MySQL password in `db.properties` (after `db.password=`).
+3. In a terminal in the project folder, compile (Windows, macOS and Linux):
+   ```
+   javac -d out -cp "lib/*" -sourcepath src src/bank/server/BankServer.java src/bank/client/BankClient.java src/bank/client/ClientSimulator.java
+   ```
+4. Start the server, then (in other terminals) the clients. On Windows:
+   ```
+   java -cp "out;lib/*" bank.server.BankServer
+   java -cp "out;lib/*" bank.client.BankClient
+   java -cp "out;lib/*" bank.client.ClientSimulator 10 20
+   ```
+   On macOS / Linux use `:` instead of `;` in `-cp "out:lib/*"`.
+
 > **If you ran an older version of this project:** its `online_bank` database
 > has accounts without passwords, so the server refuses to start and tells you
 > to run `DROP DATABASE online_bank;` in MySQL first.

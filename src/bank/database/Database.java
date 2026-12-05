@@ -30,11 +30,16 @@ import java.util.Properties;
  *
  * Every method is synchronized because one Connection is shared by all the
  * client threads, and a Connection must be used by one thread at a time.
+ *
+ * Why PreparedStatement everywhere: the "?" placeholders are filled in by JDBC,
+ * so text typed by a user can never change the SQL command (no SQL injection).
  */
 public class Database {
 
+    // The one open connection to MySQL.
     private final Connection connection;
 
+    // Private constructor: the only way to get a Database is connect() below.
     private Database(Connection connection) {
         this.connection = connection;
     }
@@ -42,6 +47,7 @@ public class Database {
     /** Connects to MySQL using the settings in db.properties and prepares the tables. */
     public static Database connect() throws BankException {
         try {
+            // Read url, database name, user and password from the file db.properties
             Properties settings = new Properties();
             try (FileInputStream file = new FileInputStream("db.properties")) {
                 settings.load(file);
@@ -67,7 +73,10 @@ public class Database {
         }
     }
 
+    /** Creates the database and the two tables if they do not exist yet. */
     private void createTables(String databaseName) throws SQLException, BankException {
+        // The name is put into the SQL text (it cannot be a "?" parameter), so check it first:
+        // only letters, digits and _ are allowed.
         if (databaseName == null || !databaseName.matches("\\w+")) {
             throw new SQLException("invalid database name in db.properties");
         }
@@ -95,13 +104,15 @@ public class Database {
 
     /** An older version of this project had no password column: do not mix the two. */
     private void checkNotOldVersion(Statement statement, String databaseName) throws SQLException, BankException {
+        // Does the accounts table exist at all?
         boolean tableExists;
         try (ResultSet rs = statement.executeQuery("SHOW TABLES LIKE 'accounts'")) {
             tableExists = rs.next();
         }
         if (!tableExists) {
-            return;
+            return; // new database: nothing to check
         }
+        // The table exists: it must already have the password column
         try (ResultSet rs = statement.executeQuery("SHOW COLUMNS FROM accounts LIKE 'password'")) {
             if (!rs.next()) {
                 throw new BankException("The database '" + databaseName + "' was made by an older version "
@@ -116,13 +127,14 @@ public class Database {
     /** CREATE: insert a new account (balance 0) and return the id that MySQL gave it. */
     public synchronized int insertAccount(String username, String passwordHash) throws BankException {
         String sql = "INSERT INTO accounts (name, password, balance) VALUES (?, ?, 0)";
+        // RETURN_GENERATED_KEYS asks MySQL to tell us the AUTO_INCREMENT id it created
         try (PreparedStatement ps = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
-            ps.setString(1, username);
-            ps.setString(2, passwordHash);
+            ps.setString(1, username);       // first ?
+            ps.setString(2, passwordHash);   // second ?
             ps.executeUpdate();
             try (ResultSet keys = ps.getGeneratedKeys()) {
-                keys.next();
-                return keys.getInt(1);
+                keys.next();                 // move to the first (and only) row
+                return keys.getInt(1);       // the new id
             }
         } catch (SQLException e) {
             throw databaseError(e);
@@ -159,7 +171,7 @@ public class Database {
         String sql = "SELECT id, name, password, balance FROM accounts ORDER BY id";
         try (Statement statement = connection.createStatement();
              ResultSet rs = statement.executeQuery(sql)) {
-            while (rs.next()) {
+            while (rs.next()) {   // one loop turn for every row of the result
                 accounts.add(new Account(rs.getInt("id"), rs.getString("name"),
                         rs.getString("password"), rs.getDouble("balance")));
             }
@@ -181,7 +193,7 @@ public class Database {
         String updateSql = "UPDATE accounts SET balance = ? WHERE id = ?";
         String insertSql = "INSERT INTO transactions (src, dest, amount, type, timestamp) VALUES (?, ?, ?, ?, ?)";
         try {
-            connection.setAutoCommit(false);
+            connection.setAutoCommit(false);   // start a database transaction: nothing is final until commit()
             try (PreparedStatement update = connection.prepareStatement(updateSql);
                  PreparedStatement insert = connection.prepareStatement(insertSql)) {
 
@@ -195,15 +207,15 @@ public class Database {
                 setNullableInt(insert, 2, dest);
                 insert.setDouble(3, amount);
                 insert.setString(4, type.name());
-                insert.setLong(5, Instant.now().getEpochSecond());
+                insert.setLong(5, Instant.now().getEpochSecond());   // current time in seconds
                 insert.executeUpdate();
 
-                connection.commit();
+                connection.commit();           // all steps worked: make them permanent together
             } catch (SQLException e) {
-                connection.rollback();
+                connection.rollback();         // something failed: undo every step above
                 throw e;
             } finally {
-                connection.setAutoCommit(true);
+                connection.setAutoCommit(true);  // back to the normal mode
             }
         } catch (SQLException e) {
             throw databaseError(e);
@@ -220,12 +232,13 @@ public class Database {
             ps.setInt(2, accountId);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
+                    // NULL columns (src of a deposit, dest of a withdrawal) become null here
                     history.add(new Transaction(
                             rs.getInt("id"),
                             getNullableInt(rs, "src"),
                             getNullableInt(rs, "dest"),
                             rs.getDouble("amount"),
-                            TransactionType.valueOf(rs.getString("type")),
+                            TransactionType.valueOf(rs.getString("type")),  // text -> enum
                             rs.getLong("timestamp")));
                 }
             }
@@ -237,6 +250,7 @@ public class Database {
 
     // ---------------- Closing and helpers ----------------
 
+    /** Closes the connection (called when the server stops). */
     public synchronized void close() {
         try {
             connection.close();
@@ -245,6 +259,7 @@ public class Database {
         }
     }
 
+    /** Puts an Integer into a statement; null becomes a real SQL NULL. */
     private static void setNullableInt(PreparedStatement ps, int index, Integer value) throws SQLException {
         if (value == null) {
             ps.setNull(index, Types.INTEGER);
@@ -253,11 +268,13 @@ public class Database {
         }
     }
 
+    /** Reads an integer column that may be NULL (a plain getInt would return 0 for NULL). */
     private static Integer getNullableInt(ResultSet rs, String column) throws SQLException {
         int value = rs.getInt(column);
-        return rs.wasNull() ? null : value;
+        return rs.wasNull() ? null : value;   // wasNull() tells if the last column read was NULL
     }
 
+    /** Turns a technical SQLException into our own BankException. */
     private static BankException databaseError(SQLException e) {
         return new BankException("Database error: " + e.getMessage());
     }

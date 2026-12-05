@@ -5,17 +5,19 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 
 /**
- * One row of the "transactions" table. It never changes after it is created.
+ * One row of the "transactions" table. It never changes after it is created
+ * (all fields are final and there are no setters).
  * src or dest is null when there is no account on that side:
  * a DEPOSIT has no source, a WITHDRAW has no destination.
  */
 public class Transaction {
 
+    // How the time is shown to the user, in the computer's own time zone.
     private static final DateTimeFormatter TIME_FORMAT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault());
 
     private final int id;
-    private final Integer src;       // null for deposits
+    private final Integer src;       // null for deposits (Integer, not int, so it can be null)
     private final Integer dest;      // null for withdrawals
     private final double amount;
     private final TransactionType type;
@@ -29,6 +31,8 @@ public class Transaction {
         this.type = type;
         this.timestamp = timestamp;
     }
+
+    // ---- Getters (read-only access) ----
 
     public int getId() {
         return id;
@@ -50,6 +54,7 @@ public class Transaction {
         return type;
     }
 
+    /** The time as readable text, for example "2026-12-03 13:24:51". */
     public String getTimeText() {
         return TIME_FORMAT.format(Instant.ofEpochSecond(timestamp));
     }

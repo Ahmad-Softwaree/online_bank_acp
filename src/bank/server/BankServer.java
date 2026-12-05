@@ -27,8 +27,10 @@ public class BankServer {
     private static final int IDLE_TIMEOUT_MS = 5 * 60 * 1000; // disconnect clients silent for 5 minutes
 
     private final int port;
-    private final Bank bank;
+    private final Bank bank;   // ONE bank shared by all client threads
+    // Thread pool: reuses threads, creates a new one when all are busy.
     private final ExecutorService clientPool = Executors.newCachedThreadPool();
+    // Numbers the clients 1, 2, 3 ... (atomic = safe to increase from several threads)
     private final AtomicInteger clientCounter = new AtomicInteger();
 
     public BankServer(Bank bank, int port) {
@@ -36,7 +38,9 @@ public class BankServer {
         this.bank = bank;
     }
 
+    /** Program entry point: connects to MySQL, builds the bank and starts listening. */
     public static void main(String[] args) {
+        // 1. Which port? Default 5000, or the number given on the command line.
         int port = DEFAULT_PORT;
         if (args.length > 0) {
             try {
@@ -47,6 +51,7 @@ public class BankServer {
             }
         }
 
+        // 2. Connect to MySQL and load the saved accounts. Without a database we cannot run.
         Database database;
         Bank bank;
         try {
@@ -61,6 +66,7 @@ public class BankServer {
         // Close the database when the server is stopped with Ctrl+C
         Runtime.getRuntime().addShutdownHook(new Thread(database::close));
 
+        // 3. Start accepting clients (this call never returns)
         new BankServer(bank, port).start();
     }
 
@@ -77,7 +83,7 @@ public class BankServer {
         } catch (IOException e) {
             System.out.println("Server error: " + e.getMessage());
         } finally {
-            clientPool.shutdownNow();
+            clientPool.shutdownNow();   // stop all client threads when the server stops
         }
     }
 
@@ -90,6 +96,7 @@ public class BankServer {
 
         private final Socket socket;
         private final int number;
+        // A new processor for every client: it stores "who is logged in" for THIS client only.
         private final CommandProcessor processor = new CommandProcessor(bank);
 
         ClientHandler(Socket socket, int number) {
@@ -97,38 +104,42 @@ public class BankServer {
             this.number = number;
         }
 
+        /** This method runs on the client's own thread. */
         @Override
         public void run() {
             log("connected from " + socket.getRemoteSocketAddress());
 
+            // try-with-resources: the socket and both streams are closed automatically at the end
             try (Socket client = socket;
                  BufferedReader in = new BufferedReader(
-                         new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));
-                 PrintWriter out = new PrintWriter(client.getOutputStream(), true, StandardCharsets.UTF_8)) {
+                         new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));  // what the client sends
+                 PrintWriter out = new PrintWriter(client.getOutputStream(), true, StandardCharsets.UTF_8)) { // what we send back
 
-                client.setSoTimeout(IDLE_TIMEOUT_MS);
+                client.setSoTimeout(IDLE_TIMEOUT_MS);   // readLine() fails if the client is silent too long
 
+                // Main loop: one line = one command. readLine() returns null when the client disconnects.
                 String line;
                 while ((line = in.readLine()) != null) {
                     line = line.trim();
                     if (line.isEmpty()) {
-                        continue;
+                        continue;                       // ignore empty lines
                     }
                     if (line.equalsIgnoreCase("QUIT")) {
                         out.println("OK Goodbye");
-                        break;
+                        break;                          // leave the loop: the connection is closed
                     }
 
+                    // Run the command. Every error becomes an "ERROR ..." line; the server never crashes.
                     String reply;
                     try {
                         reply = processor.execute(line);
                     } catch (BankException e) {
                         reply = "ERROR " + e.getMessage();
                     } catch (RuntimeException e) {
-                        e.printStackTrace();
+                        e.printStackTrace();            // a bug in our code: show it on the server only
                         reply = "ERROR Internal server error";
                     }
-                    out.println(reply);
+                    out.println(reply);                 // send the reply to the client
                     // passwords are never written to the log
                     log("[" + processor.who() + "] " + processor.describeForLog(line)
                             + "  ->  " + reply.substring(reply.lastIndexOf('\n') + 1));
@@ -143,6 +154,7 @@ public class BankServer {
             log("disconnected");
         }
 
+        /** Writes a line on the server console, starting with the client number. */
         private void log(String message) {
             System.out.println("[Client " + number + "] " + message);
         }
